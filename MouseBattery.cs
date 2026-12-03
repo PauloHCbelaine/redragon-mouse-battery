@@ -22,8 +22,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyDescription("Bateria e configuração de mouses Redragon, teclado Anne Pro 2 e dispositivos Bluetooth")]
 [assembly: AssemblyProduct("Mouse Battery Redragon")]
 [assembly: AssemblyCopyright("MIT · github.com/PauloHCbelaine/redragon-mouse-battery")]
-[assembly: AssemblyVersion("1.8.2.0")]
-[assembly: AssemblyFileVersion("1.8.2.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyFileVersion("1.9.0.0")]
 
 static class Hid
 {
@@ -73,6 +73,11 @@ static class Hid
         finally { SetupDiDestroyDeviceInfoList(set); }
         return result;
     }
+
+    [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(SafeFileHandle h, byte[] buf, int len);
+
+    // Manda um relatório "feature" (o primeiro byte é o ID do relatório).
+    public static bool SetFeature(SafeFileHandle h, byte[] buf) { return HidD_SetFeature(h, buf, buf.Length); }
 
     public static SafeFileHandle Open(string path)
     {
@@ -506,6 +511,72 @@ static class AnnePro
     [ThreadStatic] static byte[] pendingBuf;
 }
 
+// ======================= Headset JBL Quantum 650 (dongle 2.4G) =======================
+
+// Mesmo pedido de leitura que o JBL QuantumENGINE usa ("informação do aparelho", item 0x000D = bateria):
+// feature 0x88 na coleção de fabricante FF12; a resposta chega no input 0x86, com bit 7 = carregando e
+// bits 0-6 = %. Com o headset desligado o dongle não responde. Só leitura: o app nunca usa o canal 0x06
+// da coleção FF13, que mexe nas configurações internas do headset.
+// Protocolo documentado em github.com/Kjerne/KJ-BatteryHub (src/drivers/jbl.cpp).
+class JblReading
+{
+    public bool Present, Ok, Charging; public int Percent; public DateTime Time = DateTime.Now;
+}
+
+static class Jbl
+{
+    public const string Name = "JBL Quantum 650";
+
+    static string FindPath(out Hid.Caps caps)
+    {
+        caps = null;
+        foreach (string p in Hid.FindPaths("vid_0ecb&pid_2125"))
+        {
+            Hid.Caps c = Hid.GetCaps(p);
+            if (c != null && c.UsagePage == 0xFF12 && c.FeatLen >= 11 && c.InLen >= 16) { caps = c; return p; }
+        }
+        return null;
+    }
+
+    public static JblReading Read()
+    {
+        var r = new JblReading();
+        Hid.Caps caps;
+        string path = FindPath(out caps);
+        if (path == null) return r;
+        r.Present = true;
+        using (var h = Hid.Open(path))
+        {
+            if (h.IsInvalid) return r;
+            using (var fs = new FileStream(h, FileAccess.ReadWrite, caps.InLen, true))
+            {
+                // Começa a escutar antes de pedir, para não perder a resposta.
+                var buf = new byte[caps.InLen];
+                IAsyncResult pend = fs.BeginRead(buf, 0, buf.Length, null, null);
+                var req = new byte[caps.FeatLen];
+                byte[] head = { 0x88, 0x00, 0xDD, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x0D, 0x00 };
+                Array.Copy(head, req, head.Length);
+                if (!Hid.SetFeature(h, req)) return r;
+                DateTime end = DateTime.Now.AddMilliseconds(1000);
+                while (true)
+                {
+                    TimeSpan left = end - DateTime.Now;
+                    if (left <= TimeSpan.Zero || !pend.AsyncWaitHandle.WaitOne(left)) return r; // headset desligado
+                    int n = fs.EndRead(pend);
+                    if (n >= 16 && buf[0] == 0x86 && buf[1] == 0x00 && buf[2] == 0xDD && buf[11] == 0x0D && buf[12] == 0x00)
+                    {
+                        int v = buf[15] & 0x7F;
+                        if ((buf[10] & 0x80) == 0 && v <= 100) { r.Ok = true; r.Percent = v; r.Charging = (buf[15] & 0x80) != 0; }
+                        return r;
+                    }
+                    buf = new byte[caps.InLen];
+                    pend = fs.BeginRead(buf, 0, buf.Length, null, null);
+                }
+            }
+        }
+    }
+}
+
 // Estimativa de duração da bateria, uma por dispositivo.
 // Conta só o tempo em que o dispositivo esteve conectado com o PC ligado (o app aberto): PC desligado ou
 // em suspensão não entra na conta. Guarda uma leitura a cada 2 min de uso e traça a reta que melhor passa
@@ -850,6 +921,7 @@ class App : ApplicationContext
             SystemEvents.UserPreferenceChanged -= OnThemeChanged;
             mouseTray.Visible = false;
             foreach (var t in btTrays.Values) t.Visible = false;
+            ajazzTray.Visible = jblTray.Visible = false;
             Application.Exit();
         });
 
@@ -960,6 +1032,7 @@ class App : ApplicationContext
         try { foreach (var d in Bluetooth.List()) sb.AppendLine(d.Name + ": " + d.Percent + "% conectado=" + d.Connected + " atualizado " + d.Updated.ToString("yyyy-MM-dd HH:mm") + " categoria=" + d.Category); }
         catch (Exception e) { sb.AppendLine("erro: " + e.Message); }
         sb.AppendLine(DescribeAnne());
+        sb.AppendLine(DescribeJbl());
         sb.AppendLine();
 
         sb.AppendLine("== Todos os dispositivos HID (caminho · page:usage · tamanhos in/out/feature) ==");
@@ -1026,7 +1099,7 @@ class App : ApplicationContext
     // Aviso geral do app: sai pelo primeiro ícone visível na bandeja.
     void Notify(int ms, string title, string text, ToolTipIcon icon)
     {
-        NotifyIcon t = mouseTray.Visible ? mouseTray : ajazzTray.Visible ? ajazzTray : null;
+        NotifyIcon t = mouseTray.Visible ? mouseTray : ajazzTray.Visible ? ajazzTray : jblTray.Visible ? jblTray : null;
         if (t == null) foreach (var b in btTrays.Values) if (b.Visible) { t = b; break; }
         (t ?? mouseTray).ShowBalloonTip(ms, title, text, icon);
     }
@@ -1312,10 +1385,11 @@ class App : ApplicationContext
         busy = true;
         ThreadPool.QueueUserWorkItem(delegate
         {
-            MouseReading r = null; AjazzReading a = null;
+            MouseReading r = null; AjazzReading a = null; JblReading j = null;
             try { r = Mouse.Read(); } catch (Exception e) { LogError(e); r = new MouseReading(); }
             try { a = Ajazz.Read(); } catch (Exception e) { LogError(e); a = new AjazzReading(); }
-            try { ui.BeginInvoke((Action)delegate { OnMouse(r); OnAjazz(a); UpdateTrayVisibility(); UpdateFlyout(); busy = false; }); }
+            if (DateTime.Now >= jblNext) try { j = Jbl.Read(); } catch (Exception e) { LogError(e); j = new JblReading(); }
+            try { ui.BeginInvoke((Action)delegate { OnMouse(r); OnAjazz(a); if (j != null) OnJbl(j); UpdateTrayVisibility(); UpdateFlyout(); busy = false; }); }
             catch { busy = false; }
         });
     }
@@ -1335,11 +1409,57 @@ class App : ApplicationContext
     // ele fica como ícone do app (com "?"), para o menu continuar acessível.
     void UpdateTrayVisibility()
     {
-        bool others = ajazzTray.Visible;
+        bool others = ajazzTray.Visible || jblTray.Visible;
         foreach (var t in btTrays.Values) others |= t.Visible;
         mouseTray.Visible = compxPresent || mouseOnline || !others;
         if (!compxPresent && !mouseOnline && !others)
             SetIcon(mouseTray, Icons.Mouse("?", Color.Gray, false), "Nenhum mouse compatível encontrado");
+    }
+
+    // ---------- JBL Quantum 650 ----------
+
+    NotifyIcon jblTray = new NotifyIcon();
+    JblReading jbl;
+    int jblLastPct = -1; DateTime jblLastTime, jblNext;
+    bool jblWarned;
+    Drain jblDrain = new Drain("jbl_q650", 5);
+
+    // Lido a cada 30 s (15 s enquanto o headset está desligado, para notar logo quando ligar).
+    void OnJbl(JblReading j)
+    {
+        jbl = j;
+        jblNext = DateTime.Now.AddSeconds(j.Ok ? 30 : 15);
+        jblDrain.Tick(j.Ok, DateTime.Now);
+        if (!j.Present) { jblTray.Visible = false; return; }
+        if (jblTray.ContextMenuStrip == null) Attach(jblTray);
+        if (j.Ok)
+        {
+            jblDrain.Reading(j.Percent, j.Charging);
+            if (!j.Charging) { jblLastPct = j.Percent; jblLastTime = j.Time; Save("JblLast", j.Percent + ";" + j.Time.Ticks); }
+            SetIcon(jblTray, Icons.Bluetooth(j.Charging ? "" : j.Percent >= 100 ? "F" : j.Percent.ToString(),
+                j.Charging ? Color.DeepSkyBlue : LevelColor(j.Percent), j.Charging), Jbl.Name + ": " + j.Percent + "%" + (j.Charging ? " carregando" : ""));
+            if (j.Charging || j.Percent > 25) jblWarned = false;
+            else if (j.Percent <= 20 && !jblWarned)
+            {
+                jblWarned = true;
+                jblTray.ShowBalloonTip(8000, "Bateria do headset baixa", "Restam " + j.Percent + "%.", ToolTipIcon.Info);
+            }
+        }
+        else
+            SetIcon(jblTray, Icons.Bluetooth(jblLastPct >= 0 ? (jblLastPct >= 100 ? "F" : jblLastPct.ToString()) : "?", Color.Gray, false),
+                Jbl.Name + ": desligado" + (jblLastPct >= 0 ? " (último: " + jblLastPct + "%)" : ""));
+        jblTray.Visible = true;
+    }
+
+    static string DescribeJbl()
+    {
+        try
+        {
+            var j = Jbl.Read();
+            return "JBL Quantum 650 (dongle 0ECB:2125): " + (j.Ok ? j.Percent + "% carregando=" + j.Charging :
+                j.Present ? "dongle encontrado, headset sem resposta (desligado?)" : "não encontrado");
+        }
+        catch (Exception e) { return "JBL Quantum 650: erro " + e.Message; }
     }
 
     // ---------- AJAZZ ----------
@@ -1545,6 +1665,24 @@ class App : ApplicationContext
             list.Add(a);
         }
 
+        if (jbl != null && jbl.Present)
+        {
+            var h = new DeviceCard { Glyph = "\uE7F6", Name = Jbl.Name };
+            if (jbl.Ok)
+            {
+                h.State = DeviceCard.Connected; h.Percent = jbl.Percent; h.Charging = jbl.Charging;
+                h.Status = jbl.Charging ? "Carregando" : Remaining(jblDrain, jbl.Percent);
+                h.Detail = "Dongle 2.4G  ·  leitura " + jbl.Time.ToString("HH:mm:ss");
+            }
+            else
+            {
+                h.State = DeviceCard.Offline; h.Percent = jblLastPct; h.Stale = true;
+                h.Status = "headset desligado";
+                h.Detail = jblLastPct >= 0 ? "Última leitura " + When(jblLastTime) : "Ligue o headset";
+            }
+            list.Add(h);
+        }
+
         foreach (var d in bt)
         {
             if (!IsShown(d)) continue;
@@ -1614,6 +1752,9 @@ class App : ApplicationContext
     {
         object v = Load("MouseLastPct"); if (v is int) mouseRealPct = (int)v;
         mouseRealTime = Ticks(Load("MouseLastTime"));
+        string[] jl = (Load("JblLast") as string ?? "").Split(';');
+        int jp;
+        if (jl.Length == 2 && int.TryParse(jl[0], out jp)) { jblLastPct = jp; jblLastTime = Ticks(jl[1]); }
         // Última bateria lida do Anne Pro 2: "mac;%;mV;ticks". Vale enquanto ele está desconectado.
         string[] a = (Load("AnneLast") as string ?? "").Split(';');
         int pct, mv;
@@ -1665,7 +1806,7 @@ class App : ApplicationContext
             foreach (var d in Bluetooth.List())
                 File.AppendAllText(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "teste.txt"),
                     "\r\nBT " + d.Name + " " + d.Percent + "% carregando=" + d.Charging + " conectado=" + d.Connected + " atualizado=" + d.Updated.ToString("dd/MM HH:mm") + " cat=" + d.Category);
-            File.AppendAllText(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "teste.txt"), "\r\n" + DescribeAnne());
+            File.AppendAllText(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "teste.txt"), "\r\n" + DescribeAnne() + "\r\n" + DescribeJbl());
             return;
         }
         if (args.Length > 1 && args[0] == "--icons") { Icons.Preview(args[1]); return; }
