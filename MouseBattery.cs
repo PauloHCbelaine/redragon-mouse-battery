@@ -22,8 +22,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyDescription("Bateria e configuração de mouses Redragon, teclado Anne Pro 2 e dispositivos Bluetooth")]
 [assembly: AssemblyProduct("Mouse Battery Redragon")]
 [assembly: AssemblyCopyright("MIT · github.com/PauloHCbelaine/redragon-mouse-battery")]
-[assembly: AssemblyVersion("1.9.0.0")]
-[assembly: AssemblyFileVersion("1.9.0.0")]
+[assembly: AssemblyVersion("1.10.0.0")]
+[assembly: AssemblyFileVersion("1.10.0.0")]
 
 static class Hid
 {
@@ -577,6 +577,87 @@ static class Jbl
     }
 }
 
+// O JBL Quantum aparece no Windows como duas saídas, "Game" e "Chat", e o botão do fone mistura as duas
+// dentro do próprio headset (o Windows não fica sabendo). Para o botão deixar de atrapalhar, todo o som
+// vai para a saída "Game": ela vira a saída padrão para tudo, inclusive comunicação (Discord, chamadas).
+// Com o botão no meio ou do lado do game, o volume fica cheio. O Windows às vezes devolve a comunicação
+// para o "Chat" quando o dongle reconecta, por isso o app confere de novo a cada leitura do fone.
+static class AudioRoute
+{
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        int EnumAudioEndpoints(int flow, int mask, out IMMDeviceCollection col);
+        int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev);
+    }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection { int GetCount(out int n); int Item(int i, out IMMDevice d); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        int OpenPropertyStore(int access, out IPropertyStore ps);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore { int GetCount(out int n); int GetAt(int i, out PKey k); int GetValue(ref PKey k, out PVar v); }
+    [StructLayout(LayoutKind.Sequential)] struct PKey { public Guid fmt; public int pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PVar { public short vt; short r1, r2, r3; public IntPtr p; IntPtr p2; }
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+
+    // Interface não documentada que o próprio Windows usa para trocar a saída padrão (Win 7 a 11).
+    [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        int GetMixFormat(IntPtr a, IntPtr b);
+        int GetDeviceFormat(IntPtr a, int b, IntPtr c);
+        int ResetDeviceFormat(IntPtr a);
+        int SetDeviceFormat(IntPtr a, IntPtr b, IntPtr c);
+        int GetProcessingPeriod(IntPtr a, int b, IntPtr c, IntPtr d);
+        int SetProcessingPeriod(IntPtr a, IntPtr b);
+        int GetShareMode(IntPtr a, IntPtr b);
+        int SetShareMode(IntPtr a, IntPtr b);
+        int GetPropertyValue(IntPtr a, IntPtr b, IntPtr c);
+        int SetPropertyValue(IntPtr a, IntPtr b, IntPtr c);
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+        int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string id, int visible);
+    }
+    [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PolicyConfigClient { }
+
+    // Procura a saída ativa "... JBL Quantum ... Game" e a deixa como padrão nos três papéis
+    // (console, multimídia e comunicação). Devolve quantos papéis precisou trocar, ou -1 se não achou.
+    public static int ForceJblGame()
+    {
+        var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+        IMMDeviceCollection col;
+        if (en.EnumAudioEndpoints(0, 1, out col) != 0) return -1; // render, só ativas
+        int n; col.GetCount(out n);
+        PKey fn = new PKey(); fn.fmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"); fn.pid = 14;
+        string game = null;
+        for (int i = 0; i < n && game == null; i++)
+        {
+            IMMDevice d; col.Item(i, out d);
+            IPropertyStore ps; if (d.OpenPropertyStore(0, out ps) != 0) continue;
+            PVar v; if (ps.GetValue(ref fn, out v) != 0 || v.p == IntPtr.Zero) continue;
+            string name = Marshal.PtrToStringUni(v.p);
+            if (name.IndexOf("JBL Quantum", StringComparison.OrdinalIgnoreCase) >= 0 && name.IndexOf("Game", StringComparison.OrdinalIgnoreCase) >= 0)
+                d.GetId(out game);
+        }
+        if (game == null) return -1;
+        int changed = 0;
+        IPolicyConfig pc = null;
+        for (int role = 0; role < 3; role++)
+        {
+            IMMDevice cur; string id = null;
+            if (en.GetDefaultAudioEndpoint(0, role, out cur) == 0) cur.GetId(out id);
+            if (string.Equals(id, game, StringComparison.OrdinalIgnoreCase)) continue;
+            if (pc == null) pc = (IPolicyConfig)new PolicyConfigClient();
+            if (pc.SetDefaultEndpoint(game, role) == 0) changed++;
+        }
+        return changed;
+    }
+}
+
 // Estimativa de duração da bateria, uma por dispositivo.
 // Conta só o tempo em que o dispositivo esteve conectado com o PC ligado (o app aberto): PC desligado ou
 // em suspensão não entra na conta. Guarda uma leitura a cada 2 min de uso e traça a reta que melhor passa
@@ -843,7 +924,8 @@ class App : ApplicationContext
 
     NotifyIcon mouseTray = new NotifyIcon();
     System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    ToolStripMenuItem startupItem;
+    ToolStripMenuItem startupItem, jblGameItem;
+    bool jblGameOnly;
     List<ToolStripMenuItem> intervalItems = new List<ToolStripMenuItem>();
     Control ui = new Control();
     volatile bool busy;
@@ -898,6 +980,11 @@ class App : ApplicationContext
         keyboardMenu.DropDownItems.Add("(nenhum)");
         keyboardMenu.DropDownOpening += delegate { BuildKeyboardMenu(); };
         menu.Items.Add(keyboardMenu);
+        jblGameOnly = Load("JblGameOnly") is int && (int)Load("JblGameOnly") == 1;
+        jblGameItem = new ToolStripMenuItem("Fone JBL: todo o som pelo canal Game", null, delegate { ToggleJblGame(); });
+        jblGameItem.ToolTipText = "Desliga na prática o botão de game/chat: tudo toca pela saída Game, inclusive Discord e chamadas.";
+        jblGameItem.Checked = jblGameOnly;
+        menu.Items.Add(jblGameItem);
         menu.Items.Add(new ToolStripSeparator());
         var freq = new ToolStripMenuItem("Atualizar a cada");
         foreach (int s in Intervals)
@@ -1389,6 +1476,7 @@ class App : ApplicationContext
             try { r = Mouse.Read(); } catch (Exception e) { LogError(e); r = new MouseReading(); }
             try { a = Ajazz.Read(); } catch (Exception e) { LogError(e); a = new AjazzReading(); }
             if (DateTime.Now >= jblNext) try { j = Jbl.Read(); } catch (Exception e) { LogError(e); j = new JblReading(); }
+            if (j != null && j.Present && jblGameOnly) EnforceJblGame();
             try { ui.BeginInvoke((Action)delegate { OnMouse(r); OnAjazz(a); if (j != null) OnJbl(j); UpdateTrayVisibility(); UpdateFlyout(); busy = false; }); }
             catch { busy = false; }
         });
@@ -1781,6 +1869,20 @@ class App : ApplicationContext
     {
         using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
             return k != null && k.GetValue(AppName) != null;
+    }
+
+    void ToggleJblGame()
+    {
+        jblGameOnly = !jblGameOnly;
+        Save("JblGameOnly", jblGameOnly ? 1 : 0);
+        jblGameItem.Checked = jblGameOnly;
+        if (jblGameOnly) ThreadPool.QueueUserWorkItem(delegate { EnforceJblGame(); });
+    }
+
+    // Chamado fora da thread da interface.
+    void EnforceJblGame()
+    {
+        try { AudioRoute.ForceJblGame(); } catch (Exception e) { LogError(e); }
     }
 
     void ToggleStartup()
